@@ -22,6 +22,7 @@ import StatCard from "../components/ui/StatCard";
 import Badge from "../components/ui/Badge";
 import Drawer from "../components/ui/Drawer";
 import EmptyState from "../components/ui/EmptyState";
+import NewBulkImportDrawer from "../components/NewBulkImportDrawer";
 import useDocumentTitle from "../hooks/useDocumentTitle";
 import { formatCurrency, formatDateTime } from "../lib/format";
 import { InboxDownloadIcon, ClipboardListIcon } from "../components/icons";
@@ -368,7 +369,7 @@ function BatchesTable({ rows, loading, error, onOpen }) {
     return (
       <EmptyState
         title="No bulk imports yet"
-        description="When a supplier sends a large catalog/price list, it shows up here with its progress, margin/GST rules, timing and cost."
+        description="When a supplier sends a catalog on WhatsApp, or you start one with “New bulk import”, it shows up here with its progress, margin/GST rules, timing and cost."
       />
     );
   }
@@ -389,7 +390,10 @@ function BatchesTable({ rows, loading, error, onOpen }) {
         <tbody className="divide-y divide-gray-100">
           {rows.map((b) => (
             <tr key={b.id} onClick={() => onOpen(b)} className="cursor-pointer hover:bg-fairway-50/30">
-              <td className="px-4 py-3 text-gray-900">{b.supplier?.name || "—"}</td>
+              <td className="px-4 py-3 text-gray-900">
+                {b.supplier?.name || "—"}
+                <span className="block text-xs text-gray-400">{b.source === "DASHBOARD" ? "Dashboard upload" : "WhatsApp"}</span>
+              </td>
               <td className="px-4 py-3">
                 <StatusBadge map={BATCH_STATUS} status={b.status} />
               </td>
@@ -548,6 +552,7 @@ function BatchDrawer({ batchId, onClose }) {
         <div className="space-y-5">
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge map={BATCH_STATUS} status={b.status} />
+            <Badge variant="neutral">{b.source === "DASHBOARD" ? "Dashboard upload" : "WhatsApp"}</Badge>
             <span className="text-xs text-gray-400">
               {b.processedItems} / {b.totalItems} processed
             </span>
@@ -590,6 +595,12 @@ function BatchDrawer({ batchId, onClose }) {
                 ))}
               </ul>
             </div>
+          )}
+
+          {b.defaultBrand && (
+            <p className="text-xs text-gray-500">
+              Brand used where the file doesn't name one: <span className="text-gray-900">{b.defaultBrand}</span>
+            </p>
           )}
 
           {b.extractionError && (
@@ -641,6 +652,7 @@ export default function ProductImports() {
   const [selectedBatchId, setSelectedBatchId] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [actionError, setActionError] = useState(null);
+  const [newImportOpen, setNewImportOpen] = useState(false);
 
   const [draftStatus, setDraftStatus] = useState("");
   const [draftPage, setDraftPage] = useState(1);
@@ -785,6 +797,14 @@ export default function ProductImports() {
       <PageHeader
         title="Product Imports"
         subtitle="New products from suppliers — one at a time or a whole catalog — waiting for your approval before they go live on Shopify."
+        actions={
+          <button
+            onClick={() => setNewImportOpen(true)}
+            className="rounded-lg bg-fairway-700 px-4 py-2 text-sm font-medium text-white hover:bg-fairway-800"
+          >
+            New bulk import
+          </button>
+        }
       />
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-6">
@@ -940,6 +960,19 @@ export default function ProductImports() {
         busy={busyId === selectedDraft?.id}
         onClose={() => setSelectedDraft(null)}
         onDecide={decide}
+      />
+
+      <NewBulkImportDrawer
+        open={newImportOpen}
+        onClose={() => setNewImportOpen(false)}
+        onCreated={(batch) => {
+          setNewImportOpen(false);
+          setTab("batches");
+          setBatchPage(1);
+          clearSelection();
+          setRefreshTick((t) => t + 1);
+          setSelectedBatchId(batch.id);
+        }}
       />
 
       {selectedBatchId && (

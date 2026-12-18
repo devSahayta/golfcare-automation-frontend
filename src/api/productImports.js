@@ -21,3 +21,7 @@ export const fetchProductImportBatches = (params = {}) =>
 
 export const fetchProductImportBatch = (id) =>
   api.get(`/api/product-imports/batches/${id}`);
+
+// multipart: file, supplierId, rates (JSON string), defaultBrand (optional)
+export const createProductImportBatch = (formData) =>
+  api.post("/api/product-imports/batches", formData);
