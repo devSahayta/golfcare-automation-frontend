@@ -85,12 +85,20 @@ const COLUMNS = [
   {
     key: "isActive",
     header: "Status",
-    render: (row) =>
-      row.isActive ? (
-        <Badge variant="positive">Active</Badge>
-      ) : (
-        <Badge>Inactive</Badge>
-      ),
+    render: (row) => {
+      if (!row.isActive) return <Badge>Inactive</Badge>;
+      const offCount = MESSAGE_SWITCHES.filter((m) => row[m.key] === false).length;
+      return (
+        <span className="flex flex-wrap items-center gap-1">
+          <Badge variant="positive">Active</Badge>
+          {offCount === MESSAGE_SWITCHES.length ? (
+            <Badge variant="warning">Messages off</Badge>
+          ) : offCount > 0 ? (
+            <Badge variant="warning">Some messages off</Badge>
+          ) : null}
+        </span>
+      );
+    },
   },
   {
     key: "products",
@@ -102,6 +110,27 @@ const COLUMNS = [
 ];
 
 const CADENCE_OPTIONS = ["DAILY", "WEEKLY", "ON_DEMAND"];
+
+// Per-supplier switches for the scheduler's check-in WhatsApp messages
+// (supplierCheckDispatch.js). Off = that message is never sent to this
+// supplier; the supplier stays active and can still use the portal link.
+const MESSAGE_SWITCHES = [
+  {
+    key: "sendScheduledCheckins",
+    label: "Daily / weekly check-in",
+    hint: "The regular stock check-in message on the cadence above.",
+  },
+  {
+    key: "sendStaleDigest",
+    label: "Expired-items check-in",
+    hint: "Extra message when items expire before the next weekly check-in. Weekly suppliers only.",
+  },
+  {
+    key: "sendCheckinReminders",
+    label: "Reminder",
+    hint: "Follow-up when a check-in gets no reply after a couple of hours.",
+  },
+];
 const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]; // 0=Sun..6=Sat, matches supplierCheckDispatch.js
 
 const EMPTY_FORM = {
@@ -114,6 +143,10 @@ const EMPTY_FORM = {
   checkHour: 10,
   isActive: true,
   brands: [],
+  sendScheduledCheckins: true,
+  sendStaleDigest: true,
+  sendCheckinReminders: true,
+  stockConfirmationDays: "",
 };
 
 function detailToForm(detail) {
@@ -127,6 +160,10 @@ function detailToForm(detail) {
     checkHour: detail.checkHour ?? 10,
     isActive: detail.isActive ?? true,
     brands: detail.brands || [],
+    sendScheduledCheckins: detail.sendScheduledCheckins ?? true,
+    sendStaleDigest: detail.sendStaleDigest ?? true,
+    sendCheckinReminders: detail.sendCheckinReminders ?? true,
+    stockConfirmationDays: detail.stockConfirmationDays ?? "",
   };
 }
 
@@ -202,7 +239,7 @@ function BrandPicker({ catalogBrands, loading, selected, onToggle, selfSupplierI
   );
 }
 
-function SupplierForm({ form, setForm, catalogBrands, catalogLoading, selfSupplierId }) {
+function SupplierForm({ form, setForm, catalogBrands, catalogLoading, selfSupplierId, defaultStockDays }) {
   function set(field, value) {
     setForm((f) => ({ ...f, [field]: value }));
   }
@@ -309,6 +346,44 @@ function SupplierForm({ form, setForm, catalogBrands, catalogLoading, selfSuppli
         Active
       </label>
 
+      <div className="rounded-lg border border-gray-100 p-3">
+        <p className="text-xs font-medium text-gray-500">Stock check-in messages (WhatsApp)</p>
+        <p className="mt-0.5 text-xs text-gray-400">Untick to stop sending that message to this supplier.</p>
+        <div className="mt-2 space-y-2">
+          {MESSAGE_SWITCHES.map((m) => (
+            <label key={m.key} className="flex items-start gap-2 text-sm text-gray-700">
+              <input
+                type="checkbox"
+                checked={form[m.key]}
+                onChange={(e) => set(m.key, e.target.checked)}
+                className="mt-0.5 rounded border-gray-300"
+              />
+              <span>
+                {m.label}
+                <span className="block text-xs text-gray-400">{m.hint}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <label className="mb-1 block text-xs font-medium text-gray-500">Stock confirmation valid for (days)</label>
+        <input
+          type="number"
+          min={1}
+          max={90}
+          step={1}
+          value={form.stockConfirmationDays}
+          onChange={(e) => set("stockConfirmationDays", e.target.value === "" ? "" : Number(e.target.value))}
+          placeholder={defaultStockDays ? `Default: ${defaultStockDays} days` : "Default"}
+          className="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-800 placeholder:text-gray-400 focus:border-fairway-400 focus:outline-none focus:ring-1 focus:ring-fairway-400"
+        />
+        <p className="mt-1 text-xs text-gray-400">
+          How long a confirmed stock status from this supplier stays valid before it is asked again. Leave empty to use the default.
+        </p>
+      </div>
+
       <div>
         <label className="mb-1 block text-xs font-medium text-gray-500">Brands</label>
         <BrandPicker
@@ -344,6 +419,10 @@ export default function Suppliers() {
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  // Global stock-confirmation default (env AVAILABILITY_TTL_HOURS on the
+  // backend), returned with supplier detail — kept separately because a
+  // save replaces `detail` with the update response, which doesn't carry it.
+  const [defaultStockDays, setDefaultStockDays] = useState(null);
 
   const debounceRef = useRef(null);
 
@@ -389,7 +468,10 @@ export default function Suppliers() {
     setDetailTab("products");
     setDetailLoading(true);
     fetchSupplierById(row.id)
-      .then((res) => setDetail(res.data.supplier))
+      .then((res) => {
+        setDetail(res.data.supplier);
+        if (res.data.defaultStockConfirmationDays) setDefaultStockDays(res.data.defaultStockConfirmationDays);
+      })
       .finally(() => setDetailLoading(false));
   }
 
@@ -606,6 +688,7 @@ export default function Suppliers() {
               catalogBrands={catalogBrands}
               catalogLoading={catalogLoading}
               selfSupplierId={drawerMode === "edit" ? selectedId : null}
+              defaultStockDays={defaultStockDays}
             />
             <div className="flex items-center gap-2">
               <button
@@ -697,6 +780,25 @@ export default function Suppliers() {
                     : "—"}
                 </p>
               </div>
+            </div>
+
+            <div className="rounded-lg border border-gray-100 p-3">
+              <p className="text-xs text-gray-400">Stock check-in messages</p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {MESSAGE_SWITCHES.map((m) => (
+                  <Badge key={m.key} variant={detail[m.key] === false ? "warning" : "positive"}>
+                    {m.label}: {detail[m.key] === false ? "Off" : "On"}
+                  </Badge>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-gray-500">
+                Stock confirmation valid for{" "}
+                {detail.stockConfirmationDays
+                  ? `${detail.stockConfirmationDays} days`
+                  : defaultStockDays
+                    ? `${defaultStockDays} days (default)`
+                    : "the default period"}
+              </p>
             </div>
 
             <div>
