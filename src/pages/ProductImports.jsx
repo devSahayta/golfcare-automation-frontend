@@ -7,16 +7,21 @@
 // through the same backend service the emailed approval link uses, so
 // the two paths can't drift apart.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
   fetchProductImportSummary,
   fetchProductDrafts,
+  fetchProductDraft,
   approveProductDraft,
   rejectProductDraft,
   fetchProductImportBatches,
   fetchProductImportBatch,
+  startBulkApproval,
+  fetchCurrentBulkApproval,
+  ACTIVE_BULK_STATUSES,
 } from "../api/productImports";
+import BulkApprovalProgress from "../components/BulkApprovalProgress";
 import PageHeader from "../components/ui/PageHeader";
 import StatCard from "../components/ui/StatCard";
 import Badge from "../components/ui/Badge";
@@ -28,6 +33,18 @@ import { formatCurrency, formatDateTime } from "../lib/format";
 import { InboxDownloadIcon, ClipboardListIcon } from "../components/icons";
 
 const LIMIT = 20;
+
+// Approval queue page size — staff pick it, remembered in this browser.
+// 100 is the backend's per-page maximum.
+const QUEUE_PAGE_SIZES = [10, 20, 50, 100];
+const QUEUE_PAGE_SIZE_KEY = "productImports.queuePageSize";
+function initialQueuePageSize() {
+  const saved = Number(localStorage.getItem(QUEUE_PAGE_SIZE_KEY));
+  return QUEUE_PAGE_SIZES.includes(saved) ? saved : LIMIT;
+}
+const BULK_POLL_MS = 3000;
+// While a run is going, reload the queue/summary at most this often.
+const BULK_QUEUE_REFRESH_MS = 10000;
 
 const DRAFT_STATUS = {
   PENDING: { label: "Pending", variant: "warning" },
@@ -78,7 +95,9 @@ function formatDuration(ms) {
 // Results stored with the key that produced them, so "loading" is
 // derived instead of set synchronously inside the effect — same pattern
 // as Campaigns.jsx.
-function useKeyedFetch(key, fetcher) {
+// keepPrevious: while the new key loads, keep returning the last result
+// (for background refreshes) instead of reporting loading.
+function useKeyedFetch(key, fetcher, { keepPrevious = false } = {}) {
   const [result, setResult] = useState(null);
 
   useEffect(() => {
@@ -96,7 +115,7 @@ function useKeyedFetch(key, fetcher) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  const current = result?.key === key ? result : null;
+  const current = result?.key === key ? result : keepPrevious && result && !result.error ? result : null;
   return { data: current?.data ?? null, error: current?.error ?? false, loading: !current };
 }
 
@@ -209,8 +228,8 @@ function DraftsQueue({
   selectedIds,
   onToggleSelect,
   onToggleSelectAll,
-  bulkBusy,
-  bulkProgress,
+  bulkLocked,
+  totalPending,
   onBulkApprove,
 }) {
   if (loading) {
@@ -253,41 +272,40 @@ function DraftsQueue({
           <input
             type="checkbox"
             checked={allOnPageSelected}
-            disabled={bulkBusy}
+            disabled={bulkLocked}
             onChange={() => onToggleSelectAll(items.map((d) => d.id))}
             className="h-4 w-4 rounded border-gray-300 text-fairway-700 focus:ring-fairway-500 disabled:opacity-50"
           />
           Select all on this page
         </label>
-        {selectedCount > 0 && (
-          <div className="flex items-center gap-3">
-            {bulkBusy && bulkProgress ? (
-              <div className="flex items-center gap-2">
-                <div className="h-2 w-32 overflow-hidden rounded-full bg-gray-100">
-                  <div
-                    className="h-full rounded-full bg-fairway-600 transition-all"
-                    style={{ width: `${(bulkProgress.done / bulkProgress.total) * 100}%` }}
-                  />
-                </div>
-                <span className="text-xs text-gray-500">
-                  Approving {bulkProgress.done}/{bulkProgress.total}…
-                </span>
-                <span className="text-xs font-medium text-gold-600">Don't close or refresh this tab</span>
-              </div>
-            ) : (
-              <>
-                <span className="text-sm text-gray-500">{selectedCount} selected</span>
+        <div className="flex items-center gap-3">
+          {bulkLocked ? (
+            <span className="text-xs text-gray-400">A bulk approval is running — see progress above.</span>
+          ) : (
+            <>
+              {selectedCount > 0 && (
+                <>
+                  <span className="text-sm text-gray-500">{selectedCount} selected</span>
+                  <button
+                    onClick={() => onBulkApprove("selected")}
+                    className="rounded-lg bg-fairway-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-fairway-800"
+                  >
+                    {`Approve ${selectedCount}`}
+                  </button>
+                </>
+              )}
+              {totalPending > 0 && (
                 <button
-                  onClick={onBulkApprove}
-                  disabled={bulkBusy}
-                  className="rounded-lg bg-fairway-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-fairway-800 disabled:opacity-50"
+                  onClick={() => onBulkApprove("all")}
+                  className="rounded-lg border border-fairway-700 bg-white px-3 py-1.5 text-sm font-medium text-fairway-700 hover:bg-fairway-50"
+                  title={filtered ? "Every pending product matching this filter, on all pages" : "Every pending product, on all pages"}
                 >
-                  {`Approve ${selectedCount}`}
+                  {`Approve all ${totalPending}${filtered ? " matching" : ""}`}
                 </button>
-              </>
-            )}
-          </div>
-        )}
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       {items.map((d) => (
@@ -299,7 +317,7 @@ function DraftsQueue({
           onApprove={() => onDecide(d.id, "approve")}
           onReject={() => onDecide(d.id, "reject")}
           selectable
-          selectDisabled={bulkBusy}
+          selectDisabled={bulkLocked}
           selected={selectedIds.has(d.id)}
           onToggleSelect={onToggleSelect}
         />
@@ -659,41 +677,82 @@ export default function ProductImports() {
   const [batchPage, setBatchPage] = useState(1);
   const [queueImageFilter, setQueueImageFilter] = useState("");
   const [queuePage, setQueuePage] = useState(1);
+  const [queuePageSize, setQueuePageSize] = useState(initialQueuePageSize);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
-  const [bulkBusy, setBulkBusy] = useState(false);
-  // {done, total} while a bulk approval is running — drives the progress
-  // bar; null the rest of the time.
-  const [bulkProgress, setBulkProgress] = useState(null);
+  const [bulkStarting, setBulkStarting] = useState(false);
   const clearSelection = () => setSelectedIds(new Set());
 
-  // Each approval in a bulk run is its own request, driven by a loop that
-  // lives in this tab (see handleBulkApprove) — there's no server-side job
-  // continuing it. Closing/reloading mid-run stops everything from that
-  // point on; whatever's already shown as done stays done (each item's
-  // Shopify publish + DB update already fully completed before the
-  // progress bar advances past it), but anything not yet reached just
-  // never runs. This is the browser's own native "leave site?" prompt,
-  // not a custom one — browsers ignore a custom message here and show
-  // their own wording regardless of what's set.
+  // The latest bulk approval run (active, or finished but not yet closed),
+  // read from the backend. The approving happens in the scheduler, so this
+  // survives reloads and closing the tab.
+  const [bulkJob, setBulkJob] = useState(null);
+  const [bulkPolledAt, setBulkPolledAt] = useState(null);
+  const bulkActive = ACTIVE_BULK_STATUSES.includes(bulkJob?.status);
+  const lastBulkRef = useRef({ id: null, status: null, processed: 0, refreshedAt: 0 });
+
+  // Takes in a freshly fetched run. As it approves drafts they leave the
+  // queue, so the queue and counts reload every so often while it runs,
+  // and once more when it finishes.
+  const applyBulkJob = (job) => {
+    const now = Date.now();
+    const prev = lastBulkRef.current;
+    const sameJob = job && prev.id === job.id;
+    const justFinished =
+      sameJob && ACTIVE_BULK_STATUSES.includes(prev.status) && !ACTIVE_BULK_STATUSES.includes(job.status);
+    const progressed = sameJob && job.processedCount !== prev.processed;
+    let refreshedAt = sameJob ? prev.refreshedAt : now;
+    if (justFinished || (progressed && now - refreshedAt >= BULK_QUEUE_REFRESH_MS)) {
+      setRefreshTick((t) => t + 1);
+      refreshedAt = now;
+    }
+    if (justFinished) {
+      if (job.status === "DONE" && job.failedCount === 0) {
+        toast.success(`Bulk approval finished: ${job.approvedCount} approved and published.`);
+      } else if (job.status === "DONE") {
+        toast.error(`Bulk approval finished with ${job.failedCount} problem(s). See the list above the queue.`);
+      } else if (job.status === "CANCELLED") {
+        toast(`Bulk approval stopped after ${job.approvedCount} approved.`);
+      }
+    }
+    lastBulkRef.current = job
+      ? { id: job.id, status: job.status, processed: job.processedCount, refreshedAt }
+      : { id: null, status: null, processed: 0, refreshedAt: 0 };
+    setBulkJob(job);
+    setBulkPolledAt(now);
+  };
+
+  const loadBulkJob = () =>
+    fetchCurrentBulkApproval()
+      .then((res) => applyBulkJob(res.data.data))
+      // Keep showing the last known state; the next poll tries again.
+      .catch(() => {});
+
+  // On opening the page, and every few seconds while a run is going.
   useEffect(() => {
-    if (!bulkBusy) return;
-    const handler = (e) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [bulkBusy]);
+    if (bulkActive) {
+      const t = setInterval(loadBulkJob, BULK_POLL_MS);
+      return () => clearInterval(t);
+    }
+    if (!bulkJob) loadBulkJob();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bulkActive]);
 
-  const summary = useKeyedFetch(`summary|${refreshTick}`, () => fetchProductImportSummary());
+  const summary = useKeyedFetch(`summary|${refreshTick}`, () => fetchProductImportSummary(), {
+    keepPrevious: true,
+  });
 
-  const queue = useKeyedFetch(`queue|${queueImageFilter}|${queuePage}|${refreshTick}`, () =>
-    fetchProductDrafts({
-      status: "PENDING",
-      page: queuePage,
-      limit: LIMIT,
-      ...(queueImageFilter && { imageFilter: queueImageFilter }),
-    }),
+  const queue = useKeyedFetch(
+    `queue|${queueImageFilter}|${queuePage}|${queuePageSize}|${refreshTick}`,
+    () =>
+      fetchProductDrafts({
+        status: "PENDING",
+        page: queuePage,
+        limit: queuePageSize,
+        ...(queueImageFilter && { imageFilter: queueImageFilter }),
+      }),
+    // While a run is going the queue reloads in the background — keep
+    // showing the old list instead of flashing the loading placeholder.
+    { keepPrevious: bulkActive },
   );
 
   const drafts = useKeyedFetch(`drafts|${draftStatus}|${draftPage}|${refreshTick}`, () =>
@@ -748,47 +807,62 @@ export default function ProductImports() {
     });
   }
 
-  // Loops the same single-draft approve endpoint the one-at-a-time button
-  // already uses (decide(), above) — sequentially, one at a time, so each
-  // completed item updates bulkProgress and the staff actually sees it
-  // moving instead of one opaque "Working…" for however long the whole
-  // batch takes. One draft failing (already decided, Shopify hiccup,
-  // etc.) doesn't stop the rest — it's just counted at the end.
-  const handleBulkApprove = async () => {
+  // Hands the approving to the scheduler (one draft at a time, in the
+  // background) and shows its progress from the database — so it keeps
+  // going if this tab is closed or reloaded.
+  //   mode "selected": the ticked drafts
+  //   mode "all":      every pending draft matching the current filter,
+  //                    across all pages (the list is fixed when it starts)
+  const handleBulkApprove = async (mode) => {
+    const total = queue.data?.total ?? 0;
     const ids = [...selectedIds];
-    if (ids.length === 0) return;
-    if (!window.confirm(`Approve and publish ${ids.length} product(s) to Shopify?`)) return;
+    const count = mode === "all" ? total : ids.length;
+    if (count === 0) return;
+    const filterLabel = IMAGE_FILTERS.find((f) => f.value === queueImageFilter)?.label;
+    const what =
+      mode === "all"
+        ? `all ${count} pending product${count === 1 ? "" : "s"}${queueImageFilter ? ` (${filterLabel})` : ""}`
+        : `${count} selected product${count === 1 ? "" : "s"}`;
+    if (!window.confirm(`Approve and publish ${what} to Shopify? This runs in the background.`)) return;
 
-    setBulkBusy(true);
+    setBulkStarting(true);
     setActionError(null);
-    setBulkProgress({ done: 0, total: ids.length });
-
-    let approvedCount = 0;
-    const failed = [];
     try {
-      for (let i = 0; i < ids.length; i++) {
-        try {
-          await approveProductDraft(ids[i]);
-          approvedCount++;
-        } catch (err) {
-          failed.push({ id: ids[i], error: err.response?.data?.error || err.message });
-        }
-        setBulkProgress({ done: i + 1, total: ids.length });
-      }
-
-      if (failed.length === 0) {
-        toast.success(`${approvedCount} product(s) approved and published to Shopify.`);
-      } else {
-        console.error("Bulk approve failures:", failed);
-        toast.error(`${approvedCount} approved, ${failed.length} couldn't be approved — open them individually to see why.`);
-      }
-      setSelectedIds(new Set());
-      setRefreshTick((t) => t + 1);
+      const res = await startBulkApproval(
+        mode === "all"
+          ? { scope: "ALL", ...(queueImageFilter && { imageFilter: queueImageFilter }) }
+          : { scope: "SELECTED", draftIds: ids },
+      );
+      applyBulkJob(res.data.data);
+      clearSelection();
+      toast.success("Bulk approval started. You can leave this page — it keeps going.");
+    } catch (err) {
+      const message = err.response?.data?.error || "Couldn't start the bulk approval. Try again.";
+      setActionError(message);
+      toast.error(message);
+      if (err.response?.status === 409) loadBulkJob();
     } finally {
-      setBulkBusy(false);
-      setBulkProgress(null);
+      setBulkStarting(false);
     }
   };
+
+  const openDraftById = async (id) => {
+    try {
+      const res = await fetchProductDraft(id);
+      setSelectedDraft(res.data.data);
+    } catch {
+      toast.error("Couldn't open that product.");
+    }
+  };
+
+  const changeQueuePageSize = (size) => {
+    setQueuePageSize(size);
+    localStorage.setItem(QUEUE_PAGE_SIZE_KEY, String(size));
+    setQueuePage(1);
+    clearSelection();
+  };
+
+  const bulkLocked = bulkActive || bulkStarting;
 
   const s = summary.data;
 
@@ -886,7 +960,32 @@ export default function ProductImports() {
                   </option>
                 ))}
               </select>
+              <label className="ml-auto flex items-center gap-2 text-sm text-gray-500">
+                Show
+                <select
+                  value={queuePageSize}
+                  onChange={(e) => changeQueuePageSize(Number(e.target.value))}
+                  className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-700 focus:border-fairway-400 focus:outline-none focus:ring-1 focus:ring-fairway-400"
+                >
+                  {QUEUE_PAGE_SIZES.map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+                per page
+              </label>
             </div>
+            {bulkJob && (
+              <div className="mb-4">
+                <BulkApprovalProgress
+                  job={bulkJob}
+                  polledAt={bulkPolledAt}
+                  onChanged={loadBulkJob}
+                  onOpenDraft={openDraftById}
+                />
+              </div>
+            )}
             <DraftsQueue
               items={queue.data?.data || []}
               loading={queue.loading}
@@ -898,8 +997,8 @@ export default function ProductImports() {
               selectedIds={selectedIds}
               onToggleSelect={toggleSelect}
               onToggleSelectAll={toggleSelectAll}
-              bulkBusy={bulkBusy}
-              bulkProgress={bulkProgress}
+              bulkLocked={bulkLocked}
+              totalPending={queue.data?.total ?? 0}
               onBulkApprove={handleBulkApprove}
             />
             <Pager

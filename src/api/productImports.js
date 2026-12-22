@@ -16,6 +16,22 @@ export const approveProductDraft = (id) =>
 export const rejectProductDraft = (id) =>
   api.post(`/api/product-imports/drafts/${id}/reject`);
 
+// Bulk approval runs in the scheduler; these only start/watch/stop it.
+export const ACTIVE_BULK_STATUSES = ["QUEUED", "RUNNING"];
+
+// body: { scope: "ALL", imageFilter? } | { scope: "SELECTED", draftIds }
+export const startBulkApproval = (body) =>
+  api.post("/api/product-imports/bulk-approvals", body);
+
+export const fetchCurrentBulkApproval = () =>
+  api.get("/api/product-imports/bulk-approvals/current");
+
+export const cancelBulkApproval = (id) =>
+  api.post(`/api/product-imports/bulk-approvals/${id}/cancel`);
+
+export const dismissBulkApproval = (id) =>
+  api.post(`/api/product-imports/bulk-approvals/${id}/dismiss`);
+
 export const fetchProductImportBatches = (params = {}) =>
   api.get("/api/product-imports/batches", { params });
 
