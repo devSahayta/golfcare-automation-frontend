@@ -5,10 +5,23 @@
 // "No real supplier" (linked to nobody, or only to suppliers marked as
 // placeholders on the Suppliers page). Selected products, or every
 // product matching the filters, can be set to draft/active; that changes
-// Shopify too. Runs in chunks of 25 from this page with a progress bar.
+// Shopify too. Up to 25 hand-picked products change straight away; anything
+// bigger, and every "all matching" change, is a run the scheduler does
+// (ProductStatusRun) — it carries on if this page is closed, and its
+// progress shows here for every staff member until someone closes it.
 import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
-import { fetchProducts, fetchProductById, fetchProductShopify, fetchMatchingProductIds, setProductsStatus } from "../api/products";
+import {
+  fetchProducts,
+  fetchProductById,
+  fetchProductShopify,
+  setProductsStatus,
+  ACTIVE_RUN_STATUSES,
+  startProductStatusRun,
+  fetchCurrentProductStatusRun,
+  cancelProductStatusRun,
+  dismissProductStatusRun,
+} from "../api/products";
 import { fetchSuppliers } from "../api/suppliers";
 import PageHeader from "../components/ui/PageHeader";
 import DataTable from "../components/ui/DataTable";
@@ -24,7 +37,10 @@ function initialPageSize() {
   const saved = Number(localStorage.getItem(PAGE_SIZE_KEY));
   return PAGE_SIZES.includes(saved) ? saved : 20;
 }
-const CHUNK = 25; // backend maximum per request
+const INSTANT_MAX = 25; // POST /api/products/status maximum; bigger selections become a run
+const RUN_POLL_MS = 3000;
+const RUN_LIST_REFRESH_MS = 15000; // reload the table this often while a run changes products
+const RUN_PACE_SECONDS = 1.3; // roughly how long the scheduler takes per product
 
 const AVAIL_VARIANT = {
   IN_STOCK: "positive",
@@ -142,20 +158,35 @@ function SupplierCell({ suppliers }) {
   );
 }
 
-function ProgressCard({ run, onClose }) {
-  const pct = run.total ? Math.round((run.done / run.total) * 100) : 0;
-  const running = run.done < run.total && !run.stopped;
+function StatusRunCard({ run, onStop, onClose }) {
+  const active = ACTIVE_RUN_STATUSES.includes(run.status);
+  const pct = run.totalCount ? Math.round((run.processedCount / run.totalCount) * 100) : 0;
+  const label = run.targetStatus === "draft" ? "draft" : "active";
+  const left = run.totalCount - run.processedCount;
+  const minutesLeft = Math.max(1, Math.round((left * RUN_PACE_SECONDS) / 60));
+  let heading;
+  if (run.status === "QUEUED") heading = `Waiting to set ${run.totalCount} product(s) to ${label}`;
+  else if (run.status === "RUNNING") heading = `Setting ${run.totalCount} product(s) to ${label}`;
+  else if (run.status === "CANCELLED") heading = `Stopped: setting products to ${label}`;
+  else if (run.status === "FAILED") heading = `Failed: setting products to ${label}`;
+  else heading = `Set ${run.changedCount} product(s) to ${label}`;
   return (
     <div className="mb-4 rounded-xl border border-gray-200 bg-white p-4">
       <div className="flex items-center justify-between gap-3">
         <p className="text-sm font-medium text-gray-900">
-          {running ? "Setting" : "Set"} {run.total} product(s) to {run.status === "draft" ? "draft" : "active"}
-          {run.stopped && " (stopped)"}
+          {heading}
+          <span className="ml-2 font-normal text-gray-500">
+            · {run.scope === "MATCHING" ? "all matching" : "selected"} · started by {run.requestedBy}
+          </span>
         </p>
-        {running ? (
-          <button onClick={run.stop} className="text-xs text-gray-500 hover:text-gray-800">
-            Stop
-          </button>
+        {active ? (
+          run.cancelRequested ? (
+            <span className="text-xs text-gray-500">Stopping…</span>
+          ) : (
+            <button onClick={onStop} className="text-xs text-gray-500 hover:text-gray-800">
+              Stop
+            </button>
+          )
         ) : (
           <button onClick={onClose} className="text-xs text-gray-500 hover:text-gray-800">
             Close
@@ -166,19 +197,37 @@ function ProgressCard({ run, onClose }) {
         <div className="h-full bg-fairway-600 transition-all" style={{ width: `${pct}%` }} />
       </div>
       <p className="mt-2 text-xs text-gray-500">
-        {run.done} / {run.total} done · <span className="text-fairway-700">{run.changed} changed</span> ·{" "}
-        {run.unchanged} already {run.status} · <span className="text-gold-600">{run.skipped} skipped</span> ·{" "}
-        <span className={run.failed.length ? "text-red-600" : ""}>{run.failed.length} failed</span>
-        {running && " — keep this page open until it finishes."}
+        {run.processedCount} / {run.totalCount} done · <span className="text-fairway-700">{run.changedCount} changed</span> ·{" "}
+        <span className={run.skippedCount ? "text-gold-600" : ""}>{run.skippedCount} skipped</span> ·{" "}
+        <span className={run.failedCount ? "text-red-600" : ""}>{run.failedCount} failed</span>
+        {run.status === "RUNNING" && ` · about ${minutesLeft} min left`}
       </p>
-      {run.skipped > 0 && (
-        <p className="mt-1 text-xs text-gold-600">Skipped products are waiting in the approval queue — approve them there instead.</p>
+      {active && (
+        <p className="mt-1 text-xs text-gray-500">
+          {run.status === "QUEUED"
+            ? "Starts within a few seconds — or once a bulk draft approval that's running has finished."
+            : "Runs on the server — you can close this page or keep working."}
+        </p>
       )}
-      {run.failed.length > 0 && (
+      {(run.alreadyCount > 0 || run.pendingDraftCount > 0) && (
+        <p className="mt-1 text-xs text-gray-500">
+          Left out from the start:
+          {run.alreadyCount > 0 && ` ${run.alreadyCount} already ${label}`}
+          {run.alreadyCount > 0 && run.pendingDraftCount > 0 && ","}
+          {run.pendingDraftCount > 0 && ` ${run.pendingDraftCount} waiting in the approval queue (approve them there)`}.
+        </p>
+      )}
+      {run.skippedCount > 0 && (
+        <p className="mt-1 text-xs text-gold-600">
+          Skipped: changed by someone else meanwhile, deleted, or waiting in the approval queue.
+        </p>
+      )}
+      {active && run.lastError && <p className="mt-1 text-xs text-gold-600">Retrying after an error: {run.lastError}</p>}
+      {run.failures.length > 0 && (
         <ul className="mt-2 max-h-32 space-y-0.5 overflow-y-auto text-xs text-red-600">
-          {run.failed.slice(0, 50).map((f) => (
-            <li key={f.id}>
-              {f.title || f.id}: {f.reason}
+          {run.failures.slice(0, 50).map((f) => (
+            <li key={f.productId}>
+              {f.title || f.productId}: {f.error}
             </li>
           ))}
         </ul>
@@ -289,8 +338,10 @@ export default function Products() {
   const [suppliers, setSuppliers] = useState([]);
 
   const [selected, setSelected] = useState(() => new Map()); // id -> title
+  // The bulk status run (from the server) — going, or finished and not closed yet.
   const [run, setRun] = useState(null);
-  const stopRef = useRef(false);
+  const [starting, setStarting] = useState(false);
+  const lastRunRef = useRef({ id: null, status: null, processed: 0, refreshedAt: 0 });
 
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -298,7 +349,7 @@ export default function Products() {
   const [shop, setShop] = useState({ loading: false, data: null, error: null });
 
   const debounceRef = useRef(null);
-  const running = run && run.done < run.total && !run.stopped;
+  const running = Boolean(run && ACTIVE_RUN_STATUSES.includes(run.status));
 
   const filters = {
     search: search || undefined,
@@ -326,14 +377,46 @@ export default function Products() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, status, added, supplier, content, stock, sort, pageSize, offset, refreshTick]);
 
+  // Takes in a freshly fetched run: reloads the table every so often while
+  // it changes products and once more when it finishes, and says when it's done.
+  function applyRun(next) {
+    const now = Date.now();
+    const prev = lastRunRef.current;
+    const same = next && prev.id === next.id;
+    const justFinished = same && ACTIVE_RUN_STATUSES.includes(prev.status) && !ACTIVE_RUN_STATUSES.includes(next.status);
+    const progressed = same && next.processedCount !== prev.processed;
+    let refreshedAt = same ? prev.refreshedAt : now;
+    if (justFinished || (progressed && now - refreshedAt >= RUN_LIST_REFRESH_MS)) {
+      setRefreshTick((t) => t + 1);
+      refreshedAt = now;
+    }
+    if (justFinished) {
+      const label = next.targetStatus;
+      if (next.status === "DONE" && next.failedCount === 0) toast.success(`${next.changedCount} product(s) set to ${label}.`);
+      else if (next.status === "DONE") toast.error(`Finished with ${next.failedCount} product(s) that couldn't be changed — see the list above the table.`);
+      else if (next.status === "CANCELLED") toast(`Stopped after ${next.changedCount} product(s) set to ${label}.`);
+    }
+    lastRunRef.current = next
+      ? { id: next.id, status: next.status, processed: next.processedCount, refreshedAt }
+      : { id: null, status: null, processed: 0, refreshedAt: 0 };
+    setRun(next);
+  }
+
+  const loadRun = () =>
+    fetchCurrentProductStatusRun()
+      .then((res) => applyRun(res.data.data))
+      // Keep showing the last known state; the next poll tries again.
+      .catch(() => {});
+
+  // On opening the page, and every few seconds while a run is going.
   useEffect(() => {
-    if (!running) return undefined;
-    const warn = (e) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
+    if (running) {
+      const t = setInterval(loadRun, RUN_POLL_MS);
+      return () => clearInterval(t);
+    }
+    if (!run) loadRun();
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [running]);
 
   function changeFilter(setter) {
@@ -377,71 +460,88 @@ export default function Products() {
     });
   }
 
-  async function runStatusChange(ids, titles, newStatus) {
-    stopRef.current = false;
-    const state = {
-      status: newStatus,
-      total: ids.length,
-      done: 0,
-      changed: 0,
-      unchanged: 0,
-      skipped: 0,
-      failed: [],
-      stopped: false,
-      stop: () => {
-        stopRef.current = true;
-      },
-    };
-    setRun({ ...state });
-    for (let i = 0; i < ids.length; i += CHUNK) {
-      if (stopRef.current) {
-        state.stopped = true;
-        break;
-      }
-      const chunk = ids.slice(i, i + CHUNK);
-      try {
-        const res = await setProductsStatus(chunk, newStatus);
-        for (const r of res.data.results) {
-          if (r.result === "changed") state.changed++;
-          else if (r.result === "unchanged") state.unchanged++;
-          else if (r.result === "skipped") state.skipped++;
-          else state.failed.push({ id: r.id, title: titles?.get(r.id), reason: r.reason });
-        }
-      } catch (err) {
-        const reason = err.response?.data?.error || "Request failed";
-        chunk.forEach((id) => state.failed.push({ id, title: titles?.get(id), reason }));
-      }
-      state.done = Math.min(ids.length, i + chunk.length);
-      setRun({ ...state });
-    }
-    setRun({ ...state });
-    setSelected(new Map());
-    setRefreshTick((t) => t + 1);
-    if (state.failed.length) toast.error(`${state.failed.length} product(s) couldn't be changed.`);
-    else toast.success(`${state.changed} product(s) set to ${newStatus}.`);
+  function confirmText(count, newStatus, approx) {
+    const n = approx ? `up to ${count}` : count;
+    return newStatus === "draft"
+      ? `Set ${n} product(s) to DRAFT?\n\nThey will be hidden from the Shopify store (status changes in Shopify too). You can set them active again later.`
+      : `Set ${n} product(s) to ACTIVE?\n\nThey will be published on the Shopify store. Products still waiting in the approval queue are skipped.`;
   }
 
-  function confirmText(count, newStatus) {
-    return newStatus === "draft"
-      ? `Set ${count} product(s) to DRAFT?\n\nThey will be hidden from the Shopify store (status changes in Shopify too). You can set them active again later.`
-      : `Set ${count} product(s) to ACTIVE?\n\nThey will be published on the Shopify store. Products still waiting in the approval queue are skipped.`;
+  // Up to INSTANT_MAX: one request, done straight away.
+  async function changeNow(ids, newStatus) {
+    setStarting(true);
+    try {
+      const res = await setProductsStatus(ids, newStatus);
+      const results = res.data.results;
+      const count = (k) => results.filter((r) => r.result === k).length;
+      const failed = results.filter((r) => r.result === "failed");
+      const parts = [`${count("changed")} set to ${newStatus}`];
+      if (count("unchanged")) parts.push(`${count("unchanged")} already ${newStatus}`);
+      if (count("skipped")) parts.push(`${count("skipped")} skipped (waiting in the approval queue)`);
+      if (failed.length) {
+        const first = failed[0];
+        toast.error(`${parts.join(", ")}, ${failed.length} failed — ${selected.get(first.id) || "a product"}: ${first.reason}`, { duration: 8000 });
+      } else toast.success(`${parts.join(", ")}.`);
+      setSelected(new Map());
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      toast.error(err.response?.data?.error || "Couldn't change the status. Try again.");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  // Anything bigger: a run the scheduler does.
+  async function startRun(body) {
+    setStarting(true);
+    try {
+      const res = await startProductStatusRun(body);
+      const r = res.data.data;
+      const left = [];
+      if (r.alreadyCount) left.push(`${r.alreadyCount} already ${r.targetStatus}`);
+      if (r.pendingDraftCount) left.push(`${r.pendingDraftCount} waiting in the approval queue`);
+      toast.success(`Started: ${r.totalCount} product(s) to set to ${r.targetStatus}${left.length ? ` (left out: ${left.join(", ")})` : ""}.`);
+      if (body.scope === "SELECTED") setSelected(new Map());
+      applyRun(r);
+    } catch (err) {
+      if (err.response?.status === 409 && err.response.data?.data) applyRun(err.response.data.data);
+      toast.error(err.response?.data?.error || "Couldn't start the status change. Try again.");
+    } finally {
+      setStarting(false);
+    }
   }
 
   function applyToSelected(newStatus) {
     if (!window.confirm(confirmText(selected.size, newStatus))) return;
-    runStatusChange([...selected.keys()], selected, newStatus);
+    const ids = [...selected.keys()];
+    if (ids.length <= INSTANT_MAX) changeNow(ids, newStatus);
+    else startRun({ targetStatus: newStatus, scope: "SELECTED", productIds: ids });
   }
 
-  async function applyToAllMatching(newStatus) {
+  function applyToAllMatching(newStatus) {
+    if (!window.confirm(confirmText(total, newStatus, true))) return;
+    startRun({ targetStatus: newStatus, scope: "MATCHING", filters });
+  }
+
+  async function stopRun() {
+    if (!run || !window.confirm("Stop this run? Products already changed stay changed.")) return;
     try {
-      const res = await fetchMatchingProductIds(filters);
-      const { ids, total: n, capped } = res.data;
-      if (ids.length === 0) return toast("No products match these filters.");
-      const extra = capped ? `\n\nOnly the first ${ids.length} of ${n} will be changed — run it again for the rest.` : "";
-      if (!window.confirm(confirmText(ids.length, newStatus) + extra)) return;
-      runStatusChange(ids, null, newStatus);
+      const res = await cancelProductStatusRun(run.id);
+      applyRun(res.data.data);
     } catch (err) {
-      toast.error(err.response?.data?.error || "Couldn't load the matching products.");
+      toast.error(err.response?.data?.error || "Couldn't stop it. Try again.");
+      loadRun();
+    }
+  }
+
+  async function closeRun() {
+    if (!run) return;
+    try {
+      await dismissProductStatusRun(run.id);
+      applyRun(null);
+    } catch (err) {
+      toast.error(err.response?.data?.error || "Couldn't close it. Try again.");
+      loadRun();
     }
   }
 
@@ -616,17 +716,17 @@ export default function Products() {
         </select>
       </div>
 
-      {run && <ProgressCard run={run} onClose={() => setRun(null)} />}
+      {run && <StatusRunCard run={run} onStop={stopRun} onClose={closeRun} />}
 
       {!running && (selected.size > 0 || (hasFilters && total > 0)) && (
         <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm">
           {selected.size > 0 ? (
             <>
               <span className="font-medium text-gray-900">{selected.size} selected</span>
-              <button onClick={() => applyToSelected("draft")} className={`${btn} bg-gold-600 text-white hover:bg-gold-600/90`}>
+              <button onClick={() => applyToSelected("draft")} disabled={starting} className={`${btn} disabled:opacity-50 bg-gold-600 text-white hover:bg-gold-600/90`}>
                 Set as draft
               </button>
-              <button onClick={() => applyToSelected("active")} className={`${btn} border border-gray-200 bg-white text-gray-700 hover:bg-gray-50`}>
+              <button onClick={() => applyToSelected("active")} disabled={starting} className={`${btn} disabled:opacity-50 border border-gray-200 bg-white text-gray-700 hover:bg-gray-50`}>
                 Set as active
               </button>
               <button onClick={() => setSelected(new Map())} className="text-xs text-gray-500 hover:text-gray-800">
@@ -636,10 +736,10 @@ export default function Products() {
           ) : (
             <>
               <span className="text-gray-600">All {total} product(s) matching these filters:</span>
-              <button onClick={() => applyToAllMatching("draft")} className={`${btn} bg-gold-600 text-white hover:bg-gold-600/90`}>
+              <button onClick={() => applyToAllMatching("draft")} disabled={starting} className={`${btn} disabled:opacity-50 bg-gold-600 text-white hover:bg-gold-600/90`}>
                 Set all as draft
               </button>
-              <button onClick={() => applyToAllMatching("active")} className={`${btn} border border-gray-200 bg-white text-gray-700 hover:bg-gray-50`}>
+              <button onClick={() => applyToAllMatching("active")} disabled={starting} className={`${btn} disabled:opacity-50 border border-gray-200 bg-white text-gray-700 hover:bg-gray-50`}>
                 Set all as active
               </button>
             </>
