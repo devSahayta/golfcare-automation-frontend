@@ -91,6 +91,7 @@ const COLUMNS = [
       return (
         <span className="flex flex-wrap items-center gap-1">
           <Badge variant="positive">Active</Badge>
+          {row.isPlaceholder && <Badge>Placeholder</Badge>}
           {offCount === MESSAGE_SWITCHES.length ? (
             <Badge variant="warning">Messages off</Badge>
           ) : offCount > 0 ? (
@@ -142,6 +143,7 @@ const EMPTY_FORM = {
   checkDayOfWeek: 1,
   checkHour: 10,
   isActive: true,
+  isPlaceholder: false,
   brands: [],
   sendScheduledCheckins: true,
   sendStaleDigest: true,
@@ -159,6 +161,7 @@ function detailToForm(detail) {
     checkDayOfWeek: detail.checkDayOfWeek ?? 1,
     checkHour: detail.checkHour ?? 10,
     isActive: detail.isActive ?? true,
+    isPlaceholder: detail.isPlaceholder ?? false,
     brands: detail.brands || [],
     sendScheduledCheckins: detail.sendScheduledCheckins ?? true,
     sendStaleDigest: detail.sendStaleDigest ?? true,
@@ -344,6 +347,21 @@ function SupplierForm({ form, setForm, catalogBrands, catalogLoading, selfSuppli
           className="rounded border-gray-300"
         />
         Active
+      </label>
+
+      <label className="flex items-start gap-2 text-sm text-gray-700">
+        <input
+          type="checkbox"
+          checked={form.isPlaceholder}
+          onChange={(e) => set("isPlaceholder", e.target.checked)}
+          className="mt-0.5 rounded border-gray-300"
+        />
+        <span>
+          Placeholder (not a real supplier)
+          <span className="block text-xs text-gray-400">
+            Products linked only to placeholder suppliers show as &quot;No real supplier&quot; on the Products page.
+          </span>
+        </span>
       </label>
 
       <div className="rounded-lg border border-gray-100 p-3">
