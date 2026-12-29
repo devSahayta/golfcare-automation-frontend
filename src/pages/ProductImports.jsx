@@ -17,6 +17,7 @@ import {
   rejectProductDraft,
   fetchProductImportBatches,
   fetchProductImportBatch,
+  retryFailedImportItems,
   startBulkApproval,
   fetchCurrentBulkApproval,
   ACTIVE_BULK_STATUSES,
@@ -534,8 +535,24 @@ function DraftDrawer({ draft, busy, onClose, onDecide }) {
   );
 }
 
-function BatchDrawer({ batchId, onClose }) {
+function BatchDrawer({ batchId, onClose, onChanged }) {
   const [state, setState] = useState({ loading: true, data: null, error: null });
+  const [reloadTick, setReloadTick] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+
+  async function retryFailed() {
+    setRetrying(true);
+    try {
+      const res = await retryFailedImportItems(batchId);
+      toast.success(`${res.data.data.requeued} item(s) queued again. The scheduler picks them up within a few minutes.`);
+      setReloadTick((t) => t + 1);
+      onChanged?.();
+    } catch (err) {
+      toast.error(err.response?.data?.error || "Couldn't retry the failed items.");
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -550,9 +567,20 @@ function BatchDrawer({ batchId, onClose }) {
     return () => {
       cancelled = true;
     };
-  }, [batchId]);
+  }, [batchId, reloadTick]);
 
   const b = state.data;
+  // Most common reason among the failed items, so staff can fix the cause (e.g. AI credit) before retrying.
+  const failReasons = {};
+  for (const item of b?.items || []) {
+    if (item.status === "FAILED") {
+      const reason = /credit balance is too low/i.test(item.errorMessage || "")
+        ? "AI credit ran out (Anthropic balance too low)"
+        : (item.errorMessage || "Unknown error").slice(0, 120);
+      failReasons[reason] = (failReasons[reason] || 0) + 1;
+    }
+  }
+  const topReasons = Object.entries(failReasons).sort((x, y) => y[1] - x[1]).slice(0, 3);
 
   return (
     <Drawer open onClose={onClose} title={b?.supplier?.name || "Import batch"} subtitle={b ? formatDateTime(b.createdAt) : undefined}>
@@ -595,6 +623,32 @@ function BatchDrawer({ batchId, onClose }) {
               <span className="text-xs text-gray-400">({b.cost?.calls || 0} calls)</span>
             </dd>
           </dl>
+
+          {b.failedCount > 0 && b.status !== "PENDING_EXTRACTION" && (
+            <div className="rounded-lg border border-red-100 bg-red-50/60 p-3">
+              <p className="text-sm font-medium text-red-700">{b.failedCount} item(s) failed</p>
+              {topReasons.length > 0 && (
+                <ul className="mt-1 space-y-0.5 text-xs text-red-600">
+                  {topReasons.map(([reason, n]) => (
+                    <li key={reason}>
+                      {n} × {reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="mt-2 text-xs text-gray-500">
+                Retrying puts them back in the queue and runs the AI research again (about ₹2–3 each). Fix the cause first,
+                e.g. top up the AI credit.
+              </p>
+              <button
+                onClick={retryFailed}
+                disabled={retrying}
+                className="mt-2 rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {retrying ? "Queuing…" : `Retry ${b.failedCount} failed item(s)`}
+              </button>
+            </div>
+          )}
 
           {Array.isArray(b.rateRules) && b.rateRules.length > 0 && (
             <div>
@@ -1075,7 +1129,12 @@ export default function ProductImports() {
       />
 
       {selectedBatchId && (
-        <BatchDrawer key={selectedBatchId} batchId={selectedBatchId} onClose={() => setSelectedBatchId(null)} />
+        <BatchDrawer
+          key={selectedBatchId}
+          batchId={selectedBatchId}
+          onClose={() => setSelectedBatchId(null)}
+          onChanged={() => setRefreshTick((t) => t + 1)}
+        />
       )}
     </div>
   );
