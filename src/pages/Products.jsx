@@ -28,6 +28,7 @@ import DataTable from "../components/ui/DataTable";
 import Pagination from "../components/ui/Pagination";
 import Badge from "../components/ui/Badge";
 import Drawer from "../components/ui/Drawer";
+import { ImageManager, DescriptionEditor } from "../components/ProductContentEditors";
 import { formatDate } from "../lib/format";
 
 // Page size — staff pick it, remembered in this browser. 200 is the backend maximum.
@@ -68,45 +69,6 @@ const CONTENT_OPTIONS = [
   { value: "none", label: "No image and no description" },
   { value: "both", label: "Has image and description" },
 ];
-
-// Shopify descriptions are our own store's HTML, but strip anything active anyway.
-function safeHtml(html) {
-  if (!html) return "";
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  doc.querySelectorAll("script,style,iframe,object,embed,form").forEach((n) => n.remove());
-  doc.querySelectorAll("*").forEach((n) => {
-    for (const attr of [...n.attributes]) {
-      if (/^on/i.test(attr.name) || /^\s*javascript:/i.test(attr.value)) n.removeAttribute(attr.name);
-    }
-  });
-  return doc.body.innerHTML;
-}
-
-function ImageGallery({ images }) {
-  const [active, setActive] = useState(0);
-  if (!images || images.length === 0) {
-    return <div className="flex h-40 items-center justify-center rounded-lg bg-gray-50 text-sm text-gray-400">No image in Shopify</div>;
-  }
-  const main = images[Math.min(active, images.length - 1)];
-  return (
-    <div>
-      <img src={main.src} alt={main.alt} className="h-64 w-full rounded-lg border border-gray-100 bg-white object-contain" />
-      {images.length > 1 && (
-        <div className="mt-2 flex gap-2 overflow-x-auto">
-          {images.map((im, i) => (
-            <button
-              key={im.src}
-              onClick={() => setActive(i)}
-              className={`h-14 w-14 shrink-0 overflow-hidden rounded-md border ${i === active ? "border-fairway-600" : "border-gray-200"}`}
-            >
-              <img src={im.src} alt="" className="h-full w-full object-cover" />
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
 
 const STOCK_OPTIONS = [
   { value: "", label: "Stock: any" },
@@ -236,14 +198,14 @@ function StatusRunCard({ run, onStop, onClose }) {
   );
 }
 
-function ProductShopifyPanel({ shop, localVariants }) {
+function ProductShopifyPanel({ shop, localVariants, product, onImages, onDescription }) {
   const availByShopifyId = new Map(localVariants.map((v) => [v.shopifyVariantId, v.AvailabilityState?.status]));
   const single = !shop.hasVariants ? shop.variants[0] : null;
   const qty = (q) => (q === null || q === undefined ? <span className="text-gray-400">Not tracked</span> : q);
   const money = (v) => (v === null || v === undefined ? <span className="text-gray-400">—</span> : formatCurrency(v));
   return (
     <>
-      <ImageGallery images={shop.images} />
+      <ImageManager productId={product.id} productTitle={product.title} images={shop.images} onChange={onImages} />
 
       {single ? (
         <div className="grid grid-cols-2 gap-3">
@@ -302,17 +264,7 @@ function ProductShopifyPanel({ shop, localVariants }) {
         </div>
       )}
 
-      <div>
-        <h3 className="mb-2 text-sm font-medium text-gray-700">Description</h3>
-        {shop.descriptionHtml ? (
-          <div
-            className="space-y-2 text-sm leading-relaxed text-gray-700 [&_li]:ml-4 [&_li]:list-disc [&_strong]:font-medium [&_strong]:text-gray-900"
-            dangerouslySetInnerHTML={{ __html: safeHtml(shop.descriptionHtml) }}
-          />
-        ) : (
-          <p className="text-sm text-gray-400">No description in Shopify.</p>
-        )}
-      </div>
+      <DescriptionEditor productId={product.id} descriptionHtml={shop.descriptionHtml} onSaved={onDescription} />
 
       <a href={shop.adminUrl} target="_blank" rel="noreferrer" className="inline-block text-xs text-fairway-700 hover:underline">
         Open in Shopify admin ↗
@@ -824,7 +776,21 @@ export default function Products() {
 
             {shop.loading && <div className="h-64 animate-pulse rounded-lg bg-gray-100" />}
             {shop.error && <p className="rounded-lg bg-red-50 p-3 text-sm text-red-600">{shop.error}</p>}
-            {shop.data && <ProductShopifyPanel shop={shop.data} localVariants={detail.Variant || []} />}
+            {shop.data && (
+              <ProductShopifyPanel
+                shop={shop.data}
+                localVariants={detail.Variant || []}
+                product={detail}
+                onImages={(images) => {
+                  setShop((cur) => ({ ...cur, data: { ...cur.data, images } }));
+                  setRefreshTick((t) => t + 1); // "no image" filter / list thumbnails
+                }}
+                onDescription={(descriptionHtml) => {
+                  setShop((cur) => ({ ...cur, data: { ...cur.data, descriptionHtml } }));
+                  setRefreshTick((t) => t + 1);
+                }}
+              />
+            )}
           </div>
         )}
       </Drawer>

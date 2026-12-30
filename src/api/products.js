@@ -28,3 +28,21 @@ export const dismissProductStatusRun = (id) =>
 
 // live from Shopify: images, description, stock per variant, cost (staff only)
 export const fetchProductShopify = (id) => api.get(`/api/products/${id}/shopify`);
+
+// Edit a product's description and images — changes Shopify, then our copy.
+export const updateProductDescription = (id, descriptionHtml) =>
+  api.put(`/api/products/${id}/description`, { descriptionHtml });
+
+export const uploadProductImage = (id, file, alt) => {
+  const form = new FormData();
+  form.append("file", file);
+  if (alt) form.append("alt", alt);
+  return api.post(`/api/products/${id}/images`, form);
+};
+
+// body: { position?, alt? } — position 1 makes it the main image
+export const updateProductImage = (id, imageId, body) =>
+  api.put(`/api/products/${id}/images/${imageId}`, body);
+
+export const deleteProductImage = (id, imageId) =>
+  api.delete(`/api/products/${id}/images/${imageId}`);
