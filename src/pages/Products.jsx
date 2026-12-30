@@ -29,6 +29,7 @@ import Pagination from "../components/ui/Pagination";
 import Badge from "../components/ui/Badge";
 import Drawer from "../components/ui/Drawer";
 import { ImageManager, DescriptionEditor } from "../components/ProductContentEditors";
+import DeleteProductDialog from "../components/DeleteProductDialog";
 import { formatDate } from "../lib/format";
 
 // Page size — staff pick it, remembered in this browser. 200 is the backend maximum.
@@ -299,6 +300,7 @@ export default function Products() {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [shop, setShop] = useState({ loading: false, data: null, error: null });
+  const [deletingId, setDeletingId] = useState(null); // product whose delete warning is open
 
   const debounceRef = useRef(null);
   const running = Boolean(run && ACTIVE_RUN_STATUSES.includes(run.status));
@@ -513,6 +515,18 @@ export default function Products() {
     setSelectedId(null);
     setDetail(null);
     setShop({ loading: false, data: null, error: null });
+  }
+
+  function handleDeleted(productId) {
+    setDeletingId(null);
+    closeDrawer();
+    setSelected((prev) => {
+      if (!prev.has(productId)) return prev;
+      const next = new Map(prev);
+      next.delete(productId);
+      return next;
+    });
+    setRefreshTick((t) => t + 1);
   }
 
   async function setOneStatus(newStatus) {
@@ -791,9 +805,24 @@ export default function Products() {
                 }}
               />
             )}
+
+            <div className="rounded-lg border border-red-100 p-3">
+              <p className="text-sm font-medium text-gray-900">Delete product</p>
+              <p className="mt-0.5 text-xs text-gray-500">Removes it from Shopify and Golf Care OS permanently. You'll see a warning first.</p>
+              <button
+                onClick={() => setDeletingId(detail.id)}
+                className={`${btn} mt-2 border border-red-200 bg-white text-red-600 hover:bg-red-50`}
+              >
+                Delete product…
+              </button>
+            </div>
           </div>
         )}
       </Drawer>
+
+      {deletingId && (
+        <DeleteProductDialog productId={deletingId} onClose={() => setDeletingId(null)} onDeleted={() => handleDeleted(deletingId)} />
+      )}
     </div>
   );
 }

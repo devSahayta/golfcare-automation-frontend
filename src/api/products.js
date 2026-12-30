@@ -46,3 +46,9 @@ export const updateProductImage = (id, imageId, body) =>
 
 export const deleteProductImage = (id, imageId) =>
   api.delete(`/api/products/${id}/images/${imageId}`);
+
+// Delete — what it would take with it (for the warning), then the delete
+// itself: permanent, in Shopify too.
+export const fetchProductDeleteCheck = (id) => api.get(`/api/products/${id}/delete-check`);
+
+export const deleteProduct = (id) => api.delete(`/api/products/${id}`, { data: { confirm: "DELETE" } });
