@@ -31,7 +31,7 @@ export default function DeleteProductDialog({ productId, onClose, onDeleted }) {
     setDeleting(true);
     try {
       await deleteProduct(productId);
-      toast.success(`"${impact.title}" deleted from Shopify.`);
+      toast.success(impact.notInShopify ? `"${impact.title}" deleted.` : `"${impact.title}" deleted from Shopify.`);
       onDeleted();
     } catch (err) {
       toast.error(err.response?.data?.error || "Couldn't delete the product. Nothing was changed.");
@@ -41,8 +41,12 @@ export default function DeleteProductDialog({ productId, onClose, onDeleted }) {
 
   const points = [];
   if (impact) {
-    points.push("It is removed from the Shopify store permanently — this can't be undone.");
-    if (impact.status === "active") points.push("It is live on the store right now; customers won't find it any more.");
+    if (impact.notInShopify) {
+      points.push("This was never in Shopify (a leftover test row) — it is only removed from Golf Care OS. This can't be undone.");
+    } else {
+      points.push("It is removed from the Shopify store permanently — this can't be undone.");
+      if (impact.status === "active") points.push("It is live on the store right now; customers won't find it any more.");
+    }
     if (impact.totalInventory > 0) points.push(`Shopify shows ${impact.totalInventory} in stock.`);
     if (impact.variantCount > 1) points.push(`All ${impact.variantCount} variants are deleted with it.`);
     if (impact.supplierNames.length) points.push(`Linked to ${impact.supplierNames.join(", ")} — those supplier links are removed.`);
@@ -77,7 +81,7 @@ export default function DeleteProductDialog({ productId, onClose, onDeleted }) {
                 </li>
               ))}
             </ul>
-            {impact.status === "active" && (
+            {impact.status === "active" && !impact.notInShopify && (
               <p className="mt-3 rounded-lg bg-gold-300/20 px-3 py-2 text-xs text-gray-700">
                 To only hide it from the store, use “Set as draft” instead — that can be undone.
               </p>
